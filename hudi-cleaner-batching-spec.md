@@ -12,6 +12,7 @@ original plan.
 | `5a3735b3b21` | Unit tests for chunking, resume parsing and `BatchOverride`; chunking and parsing extracted into package-private helpers |
 | `be37a0ab48a` | Integration tests for legacy behavior, multiple instants, and resume |
 | `1d2287f9112` | `heapfork.version` bump to 0.2-SNAPSHOT |
+| `93725f94d3a` | Only the last batch of a run moves the recorded boundary (see "Interrupted runs") |
 
 The datalake repo enables it for the events cleaner: `EventsCleanerUSE1`
 (`datalake_api/internal/cron/datalakecron_definitions.go`) passes
@@ -59,7 +60,8 @@ behavior for callers that don't ask for it.
 - Do not change cleaning *policy* semantics (`KEEP_LATEST_BY_HOURS` /
   `KEEP_LATEST_COMMITS` continue to work exactly as before).
 - Do not attempt to fix the incremental-mode/archiver-interaction issue as part of this
-  change, that's a separate operational concern.
+  change, that's a separate operational concern. (A later change covers the case of an
+  interrupted batched run, see "Interrupted runs".)
 
 ## Design overview
 
@@ -83,6 +85,30 @@ partitions not yet covered by an earlier batch could become permanently invisibl
 future incremental cleaning (their old debris would never be revisited). See internal
 discussion doc for the full reasoning; this is the most important invariant to test for.
 
+### Interrupted runs
+
+Sharing the boundary inside one run is not enough when the run is killed between batches.
+Each completed batch is a completed clean, and two readers take the boundary from the
+*last completed clean*:
+
+- the incremental planner (`CleanPlanner.getPartitionPathsForCleanByCommits`) starts the
+  next run's partition scan from it;
+- the archiver (`ClusteringUtils.getOldestInstantToRetainForClustering`) archives the
+  replacecommits older than it.
+
+If every batch recorded the run's new boundary, a run killed after batch 1 would move
+both readers past the partitions of the batches it never ran. The next run (which has a
+different boundary, so the resume scan does not match) would not rescan them, and once
+their replacecommits were archived the files of deleted partitions could not be cleaned
+any more. This happened on `events-v1` in September and October 2026.
+
+So only the **last** batch of a run records the run's boundary. Every earlier batch
+records the boundary of the last completed clean again. Delete decisions are unaffected:
+they still use the run's boundary in every batch. After an interrupted run the recorded
+boundary is where it was before the run, so the next run's incremental scan covers the
+interrupted run's window plus its own, and the archiver keeps the replacecommits that
+window needs.
+
 ## Implementation (as built)
 
 ### Config
@@ -101,6 +127,9 @@ discussion doc for the full reasoning; this is the most important invariant to t
   When present, `requestClean(HoodieEngineContext)` uses the supplied `earliestInstant`
   and partition list instead of calling `planner.getEarliestCommitToRetain()` and
   `planner.getPartitionPathsToClean(...)`.
+- A third, optional argument `earliestInstantToRecord` is the boundary written into the
+  plan's `earliestInstantToRetain` (and from there into the clean metadata). It defaults
+  to `earliestInstant` and drives no delete decision (see "Interrupted runs").
 - The two values travel together because `CleanPlanner.getDeletePaths(partition,
   earliestInstant)` drives per-file delete decisions off `earliestInstant`. Pinning only
   the partitions would let each batch recompute the boundary and break the correctness
@@ -124,7 +153,8 @@ write rollback, `hoodie.cleaner.rollback_only` exit) and then, when the batch si
    from a prior crashed run, finish it first with `CleanActionExecutor` and reload the
    timeline, so its completion is visible to the resume scan in step 5.
 2. Compute `earliestInstant = planner.getEarliestCommitToRetain()` and the full partition
-   list with `planner.getPartitionPathsToClean(earliestInstant)`, once.
+   list with `planner.getPartitionPathsToClean(earliestInstant)`, once. Also read the
+   boundary recorded in the plan of the last completed clean, if any.
 3. If the list is empty, release resources and return `null`.
 4. `chunkForBatchedClean(list, batchSize)`: copy, sort by natural string order, and slice.
    Sorting makes chunk boundaries identical across restarts. Throws
@@ -135,7 +165,9 @@ write rollback, `hoodie.cleaner.rollback_only` exit) and then, when the batch si
 6. For each chunk index not already done:
    - build `extraMetadata` with the three keys below;
    - create a new instant time and a `CleanPlanActionExecutor` with
-     `BatchOverride(chunk, earliestInstant)`;
+     `BatchOverride(chunk, earliestInstant, earliestInstantToRecord)`, where
+     `earliestInstantToRecord` is `earliestInstant` for the last chunk (or when there is
+     no previous boundary) and the previous clean's boundary otherwise;
    - call `requestClean(instantTime)`; if it returns no plan (nothing to delete in this
      chunk) log and continue;
    - run `CleanActionExecutor.execute()` to move the instant to inflight and complete it;
@@ -191,6 +223,17 @@ These come from reading the code; they are not all covered by tests.
   work instead of causing wrong deletes.
 - **Resume only sees completed clean instants still on the active timeline.** Batches
   whose instants have been archived are not counted.
+- **A run whose last chunk has nothing to delete does not move the recorded boundary.**
+  No instant is written for that chunk, so the next run rescans this run's window too.
+  That costs a listing; the boundary moves again with the next run whose last chunk
+  produces a plan.
+- **Repeated interruptions widen the scan.** The recorded boundary stays put until a run
+  completes. If it falls before the start of the active commit timeline, the planner
+  falls back to a full-table scan, as it already does today.
+- **The recorded boundary is conservative while a run is incomplete.** The time-travel
+  and savepoint checks that read it (`TimelineUtils`, `SavepointActionExecutor`) may
+  accept a timestamp between the previous boundary and the run's boundary although
+  some partitions are already cleaned up to the latter.
 - **Return value:** only the metadata of the last non-empty batch is returned; `null`
   if every batch was empty.
 - **Metrics:** the same timer context is stopped once per batch, so the clean duration
@@ -209,14 +252,15 @@ Unit tests (`hudi-client-common`):
     total, malformed numbers, a matching entry, and a legacy instant with only
     savepoint metadata;
   - the combined case: remaining chunks skip done indices without duplicating any.
-- `TestCleanPlanActionExecutorBatchOverride`: `BatchOverride` stores its fields, and
-  accepts an empty `earliestInstant`.
+- `TestCleanPlanActionExecutorBatchOverride`: `BatchOverride` stores its fields,
+  accepts an empty `earliestInstant`, and records its own boundary unless given another.
 
 Integration tests (`TestCleanPlanExecutor`):
 
 - `testCleanInBatchesDisabledPreservesLegacyPath`
 - `testCleanInBatchesProducesMultipleInstants`
 - `testCleanInBatchesResumeSkipsCompletedBatches`
+- `testCleanInBatchesOnlyLastBatchAdvancesEarliestCommitToRetain`
 
 Not covered by tests in this repo:
 
