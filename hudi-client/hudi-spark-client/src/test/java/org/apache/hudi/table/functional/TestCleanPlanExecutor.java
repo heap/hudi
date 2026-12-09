@@ -840,6 +840,68 @@ public class TestCleanPlanExecutor extends HoodieCleanerTestBase {
         "Re-invoking clean when all batches are already complete must not create new .clean instants.");
   }
 
+  /**
+   * Only the last batch of a run records the run's earliestCommitToRetain;
+   * the earlier ones keep the value of the previous clean. The incremental
+   * planner and the archiver read it from the last completed clean, so a
+   * run interrupted between batches must leave it where it was: the next
+   * run then rescans the partitions the interrupted run never reached.
+   */
+  @Test
+  public void testCleanInBatchesOnlyLastBatchAdvancesEarliestCommitToRetain() throws Exception {
+    List<String> partitions = makePartitions(5);
+    int expectedBatches = 3;
+
+    HoodieWriteConfig config = HoodieWriteConfig.newBuilder().withPath(basePath)
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().withAssumeDatePartitioning(true).build())
+        .withCleanConfig(HoodieCleanConfig.newBuilder()
+            .withCleanerPolicy(HoodieCleaningPolicy.KEEP_LATEST_COMMITS)
+            .retainCommits(1)
+            .withCleanerPlanPartitionsBatchSize(2)
+            .build())
+        .build();
+
+    String thirdCommit = null;
+    String fourthCommit = null;
+    try (HoodieTableMetadataWriter metadataWriter = SparkHoodieBackedTableMetadataWriter.create(storageConf, config, context)) {
+      HoodieTestTable testTable = HoodieMetadataTestTable.of(metaClient, metadataWriter, Option.of(context));
+      Map<String, List<Pair<String, Integer>>> files = new HashMap<>();
+      for (String p : partitions) {
+        files.put(p, Collections.singletonList(Pair.of(UUID.randomUUID().toString(), 100)));
+      }
+
+      // Three versions of one file per partition: with one commit retained, the first
+      // run retains from the third commit and cleans the first version everywhere.
+      testTable.doWriteOperation(HoodieActiveTimeline.createNewInstantTime(), WriteOperationType.INSERT, partitions, files, false, false);
+      testTable.doWriteOperation(HoodieActiveTimeline.createNewInstantTime(), WriteOperationType.UPSERT, Collections.emptyList(), files, false, false);
+      thirdCommit = HoodieActiveTimeline.createNewInstantTime();
+      testTable.doWriteOperation(thirdCommit, WriteOperationType.UPSERT, Collections.emptyList(), files, false, false);
+      metaClient = HoodieTableMetaClient.reload(metaClient);
+      runCleaner(config, 2, true);
+
+      // A fourth version moves the boundary to the fourth commit for the second run.
+      fourthCommit = HoodieActiveTimeline.createNewInstantTime();
+      testTable.doWriteOperation(fourthCommit, WriteOperationType.UPSERT, Collections.emptyList(), files, false, false);
+      metaClient = HoodieTableMetaClient.reload(metaClient);
+      runCleaner(config, 4, true);
+    }
+    metaClient = HoodieTableMetaClient.reload(metaClient);
+
+    List<HoodieInstant> completed = metaClient.getActiveTimeline().getCleanerTimeline()
+        .filterCompletedInstants().getInstants();
+    assertEquals(2 * expectedBatches, completed.size(),
+        "Each of the two runs must land all its batches on the timeline.");
+
+    List<String> recorded = new ArrayList<>();
+    for (HoodieInstant instant : completed) {
+      recorded.add(CleanerUtils.getCleanerMetadata(metaClient, instant).getEarliestCommitToRetain());
+    }
+    assertEquals(Arrays.asList(thirdCommit, thirdCommit, thirdCommit), recorded.subList(0, expectedBatches),
+        "With no previous clean to hold on to, every batch of the first run records its own boundary.");
+    assertEquals(Arrays.asList(thirdCommit, thirdCommit, fourthCommit), recorded.subList(expectedBatches, 2 * expectedBatches),
+        "Only the last batch of the second run may move the recorded boundary forward.");
+  }
+
   private List<String> makePartitions(int count) {
     List<String> partitions = new ArrayList<>();
     for (int i = 0; i < count; i++) {

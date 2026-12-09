@@ -72,4 +72,22 @@ public class TestCleanPlanActionExecutorBatchOverride {
     assertNotNull(override.earliestInstant);
     assertEquals(false, override.earliestInstant.isPresent());
   }
+
+  @Test
+  void batchOverride_recordsItsOwnBoundaryUnlessGivenAnother() {
+    HoodieInstant earliest = new HoodieInstant(
+        HoodieInstant.State.COMPLETED, HoodieTimeline.COMMIT_ACTION, "20260102010101");
+    HoodieInstant previous = new HoodieInstant(
+        HoodieInstant.State.COMPLETED, HoodieTimeline.COMMIT_ACTION, "20260101010101");
+
+    CleanPlanActionExecutor.BatchOverride lastBatch =
+        new CleanPlanActionExecutor.BatchOverride(Arrays.asList("p0"), Option.of(earliest));
+    assertEquals("20260102010101", lastBatch.earliestInstantToRecord.get().getTimestamp());
+
+    // An earlier batch still decides deletes on this run's boundary, but records the previous one.
+    CleanPlanActionExecutor.BatchOverride earlierBatch =
+        new CleanPlanActionExecutor.BatchOverride(Arrays.asList("p0"), Option.of(earliest), Option.of(previous));
+    assertEquals("20260102010101", earlierBatch.earliestInstant.get().getTimestamp());
+    assertEquals("20260101010101", earlierBatch.earliestInstantToRecord.get().getTimestamp());
+  }
 }

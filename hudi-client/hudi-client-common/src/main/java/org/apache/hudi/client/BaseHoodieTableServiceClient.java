@@ -20,6 +20,7 @@ package org.apache.hudi.client;
 
 import org.apache.hudi.async.AsyncArchiveService;
 import org.apache.hudi.async.AsyncCleanerService;
+import org.apache.hudi.avro.model.HoodieActionInstant;
 import org.apache.hudi.avro.model.HoodieCleanMetadata;
 import org.apache.hudi.avro.model.HoodieCleanerPlan;
 import org.apache.hudi.avro.model.HoodieClusteringPlan;
@@ -805,6 +806,12 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
    * detected from the completed clean timeline's extraMetadata and skipped;
    * any straggling pending/inflight clean instant is finished first via
    * {@link CleanActionExecutor} before the resumed loop begins.
+   * <p>
+   * Interrupted runs: only the last batch records the run's
+   * {@code earliestCommitToRetain}; earlier batches keep the one of the last
+   * completed clean. A later run with a different boundary therefore starts
+   * its incremental scan where the interrupted run started, and covers the
+   * partitions that run never reached.
    */
   @Nullable
   private HoodieCleanMetadata cleanInBatches(String cleanInstantTime, Timer.Context timerContext) throws HoodieIOException {
@@ -827,8 +834,22 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
     @SuppressWarnings({"rawtypes", "unchecked"})
     CleanPlanner planner = new CleanPlanner(context, table, config);
     Option<HoodieInstant> earliestInstant = planner.getEarliestCommitToRetain();
+    // The boundary recorded by the last completed clean. Every batch but the
+    // last records it again instead of this run's (see BatchOverride), so an
+    // interrupted run does not hide its unfinished partitions from the next
+    // run's incremental scan, nor their replacecommits from the archiver.
+    Option<HoodieInstant> previousEarliestInstant = Option.empty();
     List<String> fullPartitionList;
     try {
+      Option<HoodieInstant> lastClean = table.getActiveTimeline().getCleanerTimeline().filterCompletedInstants().lastInstant();
+      if (lastClean.isPresent()) {
+        HoodieActionInstant recorded = CleanerUtils.getCleanerPlan(table.getMetaClient(),
+            HoodieTimeline.getCleanRequestedInstant(lastClean.get().getTimestamp())).getEarliestInstantToRetain();
+        if (recorded != null) {
+          previousEarliestInstant = Option.of(new HoodieInstant(
+              HoodieInstant.State.valueOf(recorded.getState()), recorded.getAction(), recorded.getTimestamp()));
+        }
+      }
       @SuppressWarnings("unchecked")
       List<String> raw = planner.getPartitionPathsToClean(earliestInstant);
       fullPartitionList = new ArrayList<>(raw);
@@ -866,6 +887,11 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
       batchMeta.put(BATCH_TOTAL_BATCHES_KEY, String.valueOf(totalBatches));
       batchMeta.put(BATCH_INDEX_KEY, String.valueOf(i));
 
+      // Without a previous boundary there is nothing to hold on to, so record this run's.
+      Option<HoodieInstant> earliestInstantToRecord = i == totalBatches - 1 || !previousEarliestInstant.isPresent()
+          ? earliestInstant
+          : previousEarliestInstant;
+
       String batchInstantTime = HoodieActiveTimeline.createNewInstantTime();
       LOG.info("Batched clean: batch {}/{} (instantTime={}, partitions={})",
           i + 1, totalBatches, batchInstantTime, chunks.get(i).size());
@@ -873,7 +899,7 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
       @SuppressWarnings({"rawtypes", "unchecked"})
       CleanPlanActionExecutor<?, ?, ?, ?> planExecutor = new CleanPlanActionExecutor(
           context, config, table, batchInstantTime, Option.of(batchMeta),
-          Option.of(new CleanPlanActionExecutor.BatchOverride(chunks.get(i), earliestInstant)));
+          Option.of(new CleanPlanActionExecutor.BatchOverride(chunks.get(i), earliestInstant, earliestInstantToRecord)));
       // Call requestClean directly (bypassing execute()) so per-batch invocations skip
       // the numCommits-since-last-clean trigger gate, which would return false for
       // batches 2..N (the just-completed batch 1 is itself the "last clean").

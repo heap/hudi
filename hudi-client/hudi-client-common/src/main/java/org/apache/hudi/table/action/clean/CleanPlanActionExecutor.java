@@ -66,14 +66,28 @@ public class CleanPlanActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I
    * the boundary while the orchestrator supplies a fixed partition slice
    * would silently break the "same earliestCommitToRetain across all
    * batches" invariant.
+   *
+   * <p>{@code earliestInstantToRecord} is the boundary written into the plan
+   * (and from there into the clean metadata). It drives no delete decision:
+   * the incremental planner and the archiver read it from the last completed
+   * clean, so the orchestrator only moves it forward on the last batch of a
+   * run. An interrupted run then leaves it where it was, and the next run
+   * rescans the partitions the interrupted one never reached.
    */
   public static final class BatchOverride {
     final List<String> partitions;
     final Option<HoodieInstant> earliestInstant;
+    final Option<HoodieInstant> earliestInstantToRecord;
 
     public BatchOverride(List<String> partitions, Option<HoodieInstant> earliestInstant) {
+      this(partitions, earliestInstant, earliestInstant);
+    }
+
+    public BatchOverride(List<String> partitions, Option<HoodieInstant> earliestInstant,
+                         Option<HoodieInstant> earliestInstantToRecord) {
       this.partitions = partitions;
       this.earliestInstant = earliestInstant;
+      this.earliestInstantToRecord = earliestInstantToRecord;
     }
   }
 
@@ -182,7 +196,10 @@ public class CleanPlanActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I
             .collect(Collectors.toList()));
       }
 
-      return new HoodieCleanerPlan(earliestInstant
+      Option<HoodieInstant> earliestInstantToRecord = batchOverride.isPresent()
+          ? batchOverride.get().earliestInstantToRecord
+          : earliestInstant;
+      return new HoodieCleanerPlan(earliestInstantToRecord
           .map(x -> new HoodieActionInstant(x.getTimestamp(), x.getAction(), x.getState().name())).orElse(null),
           planner.getLastCompletedCommitTimestamp(),
           config.getCleanerPolicy().name(), Collections.emptyMap(),
