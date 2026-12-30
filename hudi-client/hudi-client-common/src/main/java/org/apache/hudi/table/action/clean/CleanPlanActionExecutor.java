@@ -71,7 +71,7 @@ public class CleanPlanActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I
    * (and from there into the clean metadata). It drives no delete decision:
    * the incremental planner and the archiver read it from the last completed
    * clean, so the orchestrator only moves it forward on the last batch of a
-   * run. An interrupted run then leaves it where it was, and the next run
+   * run that lands on the timeline. An interrupted run then leaves it where it was, and the next run
    * rescans the partitions the interrupted one never reached.
    */
   public static final class BatchOverride {
@@ -233,24 +233,42 @@ public class CleanPlanActionExecutor<T, I, K, O> extends BaseActionExecutor<T, I
    * @return Cleaner Plan if generated
    */
   public Option<HoodieCleanerPlan> requestClean(String startCleanTime) {
+    Option<HoodieCleanerPlan> option = planClean();
+    if (option.isPresent()) {
+      saveCleanPlan(startCleanTime, option.get());
+    }
+    return option;
+  }
+
+  /**
+   * Builds the cleaner plan without saving it. Empty when the plan has no
+   * file to delete, as such a plan is never saved. The paginated-clean
+   * orchestrator uses it to plan one batch ahead, so it knows which batch
+   * is the last one to land on the timeline before saving it.
+   */
+  public Option<HoodieCleanerPlan> planClean() {
     final HoodieCleanerPlan cleanerPlan = requestClean(context);
-    Option<HoodieCleanerPlan> option = Option.empty();
     if (nonEmpty(cleanerPlan.getFilePathsToBeDeletedPerPartition())
         && cleanerPlan.getFilePathsToBeDeletedPerPartition().values().stream().mapToInt(List::size).sum() > 0) {
       // Only create cleaner plan which does some work
-      final HoodieInstant cleanInstant = new HoodieInstant(HoodieInstant.State.REQUESTED, HoodieTimeline.CLEAN_ACTION, startCleanTime);
-      // Save to both aux and timeline folder
-      try {
-        table.getActiveTimeline().saveToCleanRequested(cleanInstant, TimelineMetadataUtils.serializeCleanerPlan(cleanerPlan));
-        LOG.info("Requesting Cleaning with instant time " + cleanInstant);
-      } catch (IOException e) {
-        LOG.error("Got exception when saving cleaner requested file", e);
-        throw new HoodieIOException(e.getMessage(), e);
-      }
-      option = Option.of(cleanerPlan);
+      return Option.of(cleanerPlan);
     }
+    return Option.empty();
+  }
 
-    return option;
+  /**
+   * Saves a plan built by {@link #planClean()} as the requested clean instant {@code startCleanTime}.
+   */
+  public void saveCleanPlan(String startCleanTime, HoodieCleanerPlan cleanerPlan) {
+    final HoodieInstant cleanInstant = new HoodieInstant(HoodieInstant.State.REQUESTED, HoodieTimeline.CLEAN_ACTION, startCleanTime);
+    // Save to both aux and timeline folder
+    try {
+      table.getActiveTimeline().saveToCleanRequested(cleanInstant, TimelineMetadataUtils.serializeCleanerPlan(cleanerPlan));
+      LOG.info("Requesting Cleaning with instant time " + cleanInstant);
+    } catch (IOException e) {
+      LOG.error("Got exception when saving cleaner requested file", e);
+      throw new HoodieIOException(e.getMessage(), e);
+    }
   }
 
   @Override

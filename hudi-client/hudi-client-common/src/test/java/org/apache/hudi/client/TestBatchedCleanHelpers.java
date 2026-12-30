@@ -228,6 +228,36 @@ public class TestBatchedCleanHelpers {
     assertEquals(chunks.size(), union.size(), "every batchIndex accounted for exactly once");
   }
 
+  // -----------------------------------------------------------------
+  // parseUnfinishedBatchedRunTarget
+  // -----------------------------------------------------------------
+
+  @Test
+  void unfinished_batchRecordingAnotherBoundary_returnsItsTarget() {
+    Option<String> target = BaseHoodieTableServiceClient.parseUnfinishedBatchedRunTarget(
+        matchingExtra("20260102010101", 3, 1), "20260101010101");
+    assertEquals(Option.of("20260102010101"), target);
+  }
+
+  @Test
+  void unfinished_lastBatchOfItsRun_returnsEmpty() {
+    assertFalse(BaseHoodieTableServiceClient.parseUnfinishedBatchedRunTarget(
+        matchingExtra("20260102010101", 3, 2), "20260102010101").isPresent());
+  }
+
+  @Test
+  void unfinished_notABatch_returnsEmpty() {
+    assertFalse(BaseHoodieTableServiceClient.parseUnfinishedBatchedRunTarget(null, "20260101010101").isPresent());
+    assertFalse(BaseHoodieTableServiceClient.parseUnfinishedBatchedRunTarget(
+        Collections.emptyMap(), "20260101010101").isPresent());
+  }
+
+  @Test
+  void unfinished_runWithoutBoundary_returnsEmpty() {
+    assertFalse(BaseHoodieTableServiceClient.parseUnfinishedBatchedRunTarget(
+        matchingExtra("", 3, 1), null).isPresent());
+  }
+
   private static Map<String, String> matchingExtra(String target, int total, int index) {
     Map<String, String> extra = new HashMap<>();
     extra.put(BaseHoodieTableServiceClient.BATCH_TARGET_EARLIEST_COMMIT_KEY, target);
