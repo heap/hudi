@@ -20,6 +20,7 @@ package org.apache.hudi.client;
 
 import org.apache.hudi.async.AsyncArchiveService;
 import org.apache.hudi.async.AsyncCleanerService;
+import org.apache.hudi.avro.model.HoodieActionInstant;
 import org.apache.hudi.avro.model.HoodieCleanMetadata;
 import org.apache.hudi.avro.model.HoodieCleanerPlan;
 import org.apache.hudi.avro.model.HoodieClusteringPlan;
@@ -805,6 +806,16 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
    * detected from the completed clean timeline's extraMetadata and skipped;
    * any straggling pending/inflight clean instant is finished first via
    * {@link CleanActionExecutor} before the resumed loop begins.
+   * <p>
+   * Interrupted runs: only the last batch that lands on the timeline records
+   * the run's {@code earliestCommitToRetain}; earlier batches keep the one of
+   * the last completed clean.
+   * <p>
+   * Such a run is finished first, with its own boundary, before a new run
+   * starts: its incremental scan from the held boundary lists the same
+   * partitions again, so resume skips the batches it completed. A backlog
+   * longer than the job's timeout is then worked off over several
+   * invocations instead of being restarted from the first chunk each time.
    */
   @Nullable
   private HoodieCleanMetadata cleanInBatches(String cleanInstantTime, Timer.Context timerContext) throws HoodieIOException {
@@ -821,14 +832,98 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
       table.getMetaClient().reloadActiveTimeline();
     }
 
+    HoodieCleanMetadata lastMetadata = null;
+    Option<HoodieInstant> unfinishedTarget = findUnfinishedBatchedRunTarget(table);
+    if (unfinishedTarget.isPresent()) {
+      LOG.info("Batched clean: finishing the interrupted run with targetEarliestCommitToRetain={} first.",
+          unfinishedTarget.get().getTimestamp());
+      lastMetadata = runBatchedClean(table, cleanInstantTime, unfinishedTarget, timerContext);
+      table = createTable(config, hadoopConf);
+    }
+    HoodieCleanMetadata metadata = runBatchedClean(table, cleanInstantTime, Option.empty(), timerContext);
+
+    releaseResources(cleanInstantTime);
+    return metadata != null ? metadata : lastMetadata;
+  }
+
+  /**
+   * The boundary of the batched run that the last completed clean belongs to,
+   * if that run stopped before its last batch landed. Only the last batch to
+   * land records the run's target, so a batch whose target differs from the
+   * boundary it recorded belongs to an unfinished run.
+   */
+  private Option<HoodieInstant> findUnfinishedBatchedRunTarget(HoodieTable table) {
+    Option<HoodieInstant> lastClean = table.getActiveTimeline().getCleanerTimeline().filterCompletedInstants().lastInstant();
+    if (!lastClean.isPresent() || table.getActiveTimeline().isEmpty(lastClean.get())) {
+      return Option.empty();
+    }
+    HoodieCleanMetadata meta;
+    try {
+      meta = TimelineMetadataUtils.deserializeHoodieCleanMetadata(table.getActiveTimeline().getInstantDetails(lastClean.get()).get());
+    } catch (IOException e) {
+      throw new HoodieIOException("Failed to read clean instant " + lastClean.get(), e);
+    }
+    Option<String> target = parseUnfinishedBatchedRunTarget(meta.getExtraMetadata(), meta.getEarliestCommitToRetain());
+    if (!target.isPresent()) {
+      return Option.empty();
+    }
+    // The recorded boundary is older than the target, and the archiver keeps every
+    // instant from it on, so the target is still on the active timeline.
+    Option<HoodieInstant> instant = table.getCompletedCommitsTimeline()
+        .filter(i -> i.getTimestamp().equals(target.get())).firstInstant();
+    if (!instant.isPresent()) {
+      LOG.warn("Batched clean: target {} of the interrupted run is not on the active timeline; starting a new run.", target.get());
+    }
+    return instant;
+  }
+
+  /**
+   * The target boundary of an unfinished batched run, from a completed
+   * batch's extraMetadata and the boundary it recorded; empty if the clean is
+   * not a batch, or is the last batch of its run.
+   * <p>Package-private for unit testing.
+   */
+  static Option<String> parseUnfinishedBatchedRunTarget(Map<String, String> extra, String recordedEarliestCommit) {
+    String target = extra == null ? null : extra.get(BATCH_TARGET_EARLIEST_COMMIT_KEY);
+    if (target == null || target.isEmpty() || target.equals(recordedEarliestCommit)) {
+      return Option.empty();
+    }
+    return Option.of(target);
+  }
+
+  /**
+   * One batched clean run, with the given boundary or, if empty, the one the
+   * planner computes. Returns the metadata of the last batch that landed, or
+   * {@code null} if none did.
+   */
+  @Nullable
+  private HoodieCleanMetadata runBatchedClean(HoodieTable table, String cleanInstantTime,
+                                              Option<HoodieInstant> pinnedEarliestInstant, Timer.Context timerContext) {
     // Compute the retention boundary and full partition list ONCE. Both are
     // pinned across every batch in this run (BatchOverride) so per-partition
     // delete decisions stay consistent.
     @SuppressWarnings({"rawtypes", "unchecked"})
     CleanPlanner planner = new CleanPlanner(context, table, config);
-    Option<HoodieInstant> earliestInstant = planner.getEarliestCommitToRetain();
+    @SuppressWarnings("unchecked")
+    Option<HoodieInstant> earliestInstant = pinnedEarliestInstant.isPresent()
+        ? pinnedEarliestInstant
+        : planner.getEarliestCommitToRetain();
+    // The boundary recorded by the last completed clean. Every batch but the
+    // last records it again instead of this run's (see BatchOverride), so an
+    // interrupted run does not hide its unfinished partitions from the next
+    // run's incremental scan, nor their replacecommits from the archiver.
+    Option<HoodieInstant> previousEarliestInstant = Option.empty();
     List<String> fullPartitionList;
     try {
+      Option<HoodieInstant> lastClean = table.getActiveTimeline().getCleanerTimeline().filterCompletedInstants().lastInstant();
+      if (lastClean.isPresent()) {
+        HoodieActionInstant recorded = CleanerUtils.getCleanerPlan(table.getMetaClient(),
+            HoodieTimeline.getCleanRequestedInstant(lastClean.get().getTimestamp())).getEarliestInstantToRetain();
+        if (recorded != null) {
+          previousEarliestInstant = Option.of(new HoodieInstant(
+              HoodieInstant.State.valueOf(recorded.getState()), recorded.getAction(), recorded.getTimestamp()));
+        }
+      }
       @SuppressWarnings("unchecked")
       List<String> raw = planner.getPartitionPathsToClean(earliestInstant);
       fullPartitionList = new ArrayList<>(raw);
@@ -838,7 +933,6 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
 
     if (fullPartitionList.isEmpty()) {
       LOG.info("Batched clean: nothing to clean. Table is already clean.");
-      releaseResources(cleanInstantTime);
       return null;
     }
 
@@ -856,6 +950,19 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
           alreadyDone.size(), new TreeSet<>(alreadyDone));
     }
 
+    // Without a previous boundary there is nothing to hold on to, so record this run's.
+    Option<HoodieInstant> earliestInstantToRecord = previousEarliestInstant.isPresent()
+        ? previousEarliestInstant
+        : earliestInstant;
+
+    // A batch with nothing to delete writes no instant, so the last chunk may
+    // never land on the timeline. Each batch is therefore planned before the
+    // previous one runs: the last batch that lands is known when it is saved,
+    // and only that one records this run's boundary.
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    CleanPlanActionExecutor<?, ?, ?, ?> saver = new CleanPlanActionExecutor(context, config, table, cleanInstantTime, Option.empty());
+    HoodieCleanerPlan pendingPlan = null;
+    int pendingIndex = -1;
     HoodieCleanMetadata lastMetadata = null;
     for (int i = 0; i < totalBatches; i++) {
       if (alreadyDone.contains(i)) {
@@ -866,18 +973,16 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
       batchMeta.put(BATCH_TOTAL_BATCHES_KEY, String.valueOf(totalBatches));
       batchMeta.put(BATCH_INDEX_KEY, String.valueOf(i));
 
-      String batchInstantTime = HoodieActiveTimeline.createNewInstantTime();
-      LOG.info("Batched clean: batch {}/{} (instantTime={}, partitions={})",
-          i + 1, totalBatches, batchInstantTime, chunks.get(i).size());
+      LOG.info("Batched clean: planning batch {}/{} (partitions={})", i + 1, totalBatches, chunks.get(i).size());
 
       @SuppressWarnings({"rawtypes", "unchecked"})
       CleanPlanActionExecutor<?, ?, ?, ?> planExecutor = new CleanPlanActionExecutor(
-          context, config, table, batchInstantTime, Option.of(batchMeta),
-          Option.of(new CleanPlanActionExecutor.BatchOverride(chunks.get(i), earliestInstant)));
-      // Call requestClean directly (bypassing execute()) so per-batch invocations skip
+          context, config, table, cleanInstantTime, Option.of(batchMeta),
+          Option.of(new CleanPlanActionExecutor.BatchOverride(chunks.get(i), earliestInstant, earliestInstantToRecord)));
+      // Call planClean directly (bypassing execute()) so per-batch invocations skip
       // the numCommits-since-last-clean trigger gate, which would return false for
       // batches 2..N (the just-completed batch 1 is itself the "last clean").
-      Option<HoodieCleanerPlan> plan = planExecutor.requestClean(batchInstantTime);
+      Option<HoodieCleanerPlan> plan = planExecutor.planClean();
       if (!plan.isPresent()) {
         // No files to delete in this chunk. Still record it as "done" for this
         // logical run so resume doesn't retry it. Cheapest way: skip and let
@@ -889,24 +994,51 @@ public abstract class BaseHoodieTableServiceClient<I, T, O> extends BaseHoodieCl
         continue;
       }
 
-      table.getMetaClient().reloadActiveTimeline();
-      @SuppressWarnings({"rawtypes", "unchecked"})
-      CleanActionExecutor batchExecutor = new CleanActionExecutor(context, config, table, batchInstantTime);
-      HoodieCleanMetadata metadata = (HoodieCleanMetadata) batchExecutor.execute();
-      table.getMetaClient().reloadActiveTimeline();
-      if (metadata != null) {
-        lastMetadata = metadata;
-        if (timerContext != null) {
-          long durationMs = metrics.getDurationInMs(timerContext.stop());
-          metrics.updateCleanMetrics(durationMs, metadata.getTotalFilesDeleted());
-        }
-        LOG.info("Batched clean: batch {}/{} complete. filesDeleted={} earliestCommitToRetain={}",
-            i + 1, totalBatches, metadata.getTotalFilesDeleted(), metadata.getEarliestCommitToRetain());
+      if (pendingPlan != null) {
+        lastMetadata = runCleanBatch(table, saver, pendingPlan, pendingIndex, totalBatches, timerContext, lastMetadata);
       }
+      pendingPlan = plan.get();
+      pendingIndex = i;
     }
 
-    releaseResources(cleanInstantTime);
+    if (pendingPlan != null) {
+      pendingPlan.setEarliestInstantToRetain(earliestInstant
+          .map(x -> new HoodieActionInstant(x.getTimestamp(), x.getAction(), x.getState().name())).orElse(null));
+      lastMetadata = runCleanBatch(table, saver, pendingPlan, pendingIndex, totalBatches, timerContext, lastMetadata);
+    }
+
     return lastMetadata;
+  }
+
+  /**
+   * Saves one planned batch of {@link #cleanInBatches} as a new clean
+   * instant and runs it. Returns its metadata, or {@code lastMetadata} if it
+   * produced none.
+   */
+  @Nullable
+  private HoodieCleanMetadata runCleanBatch(HoodieTable table, CleanPlanActionExecutor<?, ?, ?, ?> saver,
+                                            HoodieCleanerPlan plan, int index, int totalBatches,
+                                            Timer.Context timerContext, @Nullable HoodieCleanMetadata lastMetadata) {
+    String batchInstantTime = HoodieActiveTimeline.createNewInstantTime();
+    LOG.info("Batched clean: batch {}/{} (instantTime={}, partitions={})",
+        index + 1, totalBatches, batchInstantTime, plan.getFilePathsToBeDeletedPerPartition().size());
+    saver.saveCleanPlan(batchInstantTime, plan);
+
+    table.getMetaClient().reloadActiveTimeline();
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    CleanActionExecutor batchExecutor = new CleanActionExecutor(context, config, table, batchInstantTime);
+    HoodieCleanMetadata metadata = (HoodieCleanMetadata) batchExecutor.execute();
+    table.getMetaClient().reloadActiveTimeline();
+    if (metadata == null) {
+      return lastMetadata;
+    }
+    if (timerContext != null) {
+      long durationMs = metrics.getDurationInMs(timerContext.stop());
+      metrics.updateCleanMetrics(durationMs, metadata.getTotalFilesDeleted());
+    }
+    LOG.info("Batched clean: batch {}/{} complete. filesDeleted={} earliestCommitToRetain={}",
+        index + 1, totalBatches, metadata.getTotalFilesDeleted(), metadata.getEarliestCommitToRetain());
+    return metadata;
   }
 
   /**
